@@ -10,6 +10,8 @@
       build      Incremental derleme (varsayılan hızlı yol, clean YOK).
       pack       build + SADECE DEĞİŞEN projeleri paketle + yerel feed'e kopyala
                  + global NuGet cache'inden sadece o paketleri düşür.
+                 Paketlenecek bir şey olmasa da feed'deki nupkg'ı cache'tekinden
+                 yeni olan (bayat) cache girdileri düşürülür.
                  -All ile tüm projeler paketlenir.
       test       Ayarlardaki test projelerini çalıştırır.
       clean      dotnet clean (istisnai durumlar için).
@@ -169,6 +171,35 @@ function Get-GlobalPackagesPath {
     return ($line -replace '^[^:]+:\s*', '').Trim()
 }
 
+# Emniyet ağı: feed'deki nupkg, global cache'teki açılmış kopyasından YENİYSE o cache girdisi
+# bayattır (aynı id+versiyon) → düşürülür; tüketici bir sonraki restore'da feed'den yeniden açar.
+# Neden: GeneratePackageOnBuild=true olan bir proje paketini BUILD adımında üretip feed'e yazar;
+# değişiklik tespiti "dll nupkg'dan yeni değil" deyip projeyi atlar ve cache bayat kalırdı
+# (Toltek.Berry 'rail' enum vakası; Toltek.Themes.SmartAdmin.Web, 1 Ara 2026 — o vakada hiçbir şey
+# paketlenmediği için erken çıkış dalında bu adım hiç çalışmıyordu).
+# Cache girdisinin zamanı = NuGet'in açma bitince yazdığı işaret dosyası (.nupkg.metadata, yoksa
+# .nupkg.sha512). nuspec ve lib dosyalarının zamanı güvenilmez (NuGet onları zip girdisinin zamanına
+# çeker ya da sonradan yeniden yazar). Feed'e dokunulmaz; -DryRun'da yalnız raporlanır.
+function Remove-StaleCachedPackages([string]$GlobalPackages) {
+    $stale = 0
+    foreach ($nupkg in Get-ChildItem $script:PackageFolder -Filter '*.nupkg' -File -ErrorAction SilentlyContinue) {
+        if ($nupkg.BaseName -notmatch '^(?<id>.+?)\.(?<ver>\d+(\.\d+)+(-[0-9A-Za-z.-]+)?)$') { continue }
+        $id = $Matches.id; $ver = $Matches.ver
+        $lid = $id.ToLowerInvariant(); $lver = $ver.ToLowerInvariant()
+        $dir = [System.IO.Path]::Combine($GlobalPackages, $lid, $lver)
+        # Feed yüzlerce nupkg tutar; pipeline yerine düz .NET çağrıları (no-op pack'i yavaşlatmasın).
+        $marker = [System.IO.Path]::Combine($dir, '.nupkg.metadata')
+        if (-not [System.IO.File]::Exists($marker)) { $marker = [System.IO.Path]::Combine($dir, "$lid.$lver.nupkg.sha512") }
+        if (-not [System.IO.File]::Exists($marker)) { continue } # cache'te yok ya da yarım → NuGet zaten yeniden açar
+        if ($nupkg.LastWriteTimeUtc -le [System.IO.File]::GetLastWriteTimeUtc($marker)) { continue }
+        $stale++
+        if ($DryRun) { Write-Log "   cache silinecekti (bayat): $id/$ver"; continue }
+        Remove-Item -LiteralPath $dir -Recurse -Force
+        Write-Log "   cache silindi (bayat): $id/$ver"
+    }
+    if ($stale -eq 0) { Write-Log '   bayat cache girdisi yok.' }
+}
+
 # Paketlenebilir projeler: settings.packableRoots altındakiler (örn. sadece src/).
 function Select-PackableProjects([object[]]$AllProjects) {
     $roots = @($script:Settings.packableRoots)
@@ -254,7 +285,6 @@ function Action-Test {
 }
 
 function Action-Pack {
-    $runStart = (Get-Date).ToUniversalTime()
     if ($DryRun) { Write-Warn2 'DryRun — build atlandı, mevcut çıktılara göre tespit yapılıyor.' }
     else { Action-Build }
 
@@ -284,12 +314,19 @@ function Action-Pack {
 
     if ($toPack.Count -eq 0) {
         Write-Ok 'Tüm paketler güncel — paketlenecek bir şey yok.'
+        # Paketleme yok ama feed, BUILD adımında pack-on-build ile tazelenmiş olabilir (bkz.
+        # Remove-StaleCachedPackages). Burada yapılan tek iş bayat cache girdilerini düşürmek.
+        Invoke-Step 'Global cache eviction (bayat cache)' { Remove-StaleCachedPackages (Get-GlobalPackagesPath) }
         return
     }
 
     Write-Info "Paketlenecek $($toPack.Count) proje:"
     $toPack | ForEach-Object { Write-Log "   * $($_.PackageId) $($_.Version)" }
-    if ($DryRun) { Write-Warn2 'DryRun — paketleme yapılmadı.'; return }
+    if ($DryRun) {
+        Write-Warn2 'DryRun — paketleme yapılmadı.'
+        Invoke-Step 'Global cache eviction (bayat cache)' { Remove-StaleCachedPackages (Get-GlobalPackagesPath) }
+        return
+    }
 
     # 2) Değişenleri tek MSBuild çağrısında paralel paketle (--no-build eşdeğeri).
     #    ToltekPack=true → GeneratePackageOnBuild=true → CopyPackage nupkg'ı feed'e kopyalar.
@@ -324,23 +361,9 @@ $items
         }
     }
 
-    # 3b) Emniyet ağı: bu çalıştırma sırasında feed'de yenilenen ama toPack'te OLMAYAN
-    #     nupkg'lar da cache'ten düşürülür. Bir proje GeneratePackageOnBuild=true ile BUILD
-    #     adımında paketlenirse nupkg tazelenir, değişiklik tespiti "dll nupkg'dan yeni değil"
-    #     deyip projeyi atlar ve cache bayat kalırdı (Toltek.Berry / 'rail' enum vakası).
-    Invoke-Step 'Global cache eviction (pack-on-build kaçakları)' {
-        foreach ($nupkg in Get-ChildItem $script:PackageFolder -Filter '*.nupkg' -File) {
-            if ($nupkg.LastWriteTimeUtc -lt $runStart) { continue }
-            if ($nupkg.BaseName -notmatch '^(?<id>.+?)\.(?<ver>\d+(\.\d+)+(-[0-9A-Za-z.-]+)?)$') { continue }
-            $id = $Matches.id; $ver = $Matches.ver
-            if ($toPack | Where-Object { $_.PackageId -eq $id -and $_.Version -eq $ver }) { continue }
-            $dir = [System.IO.Path]::Combine($gpf, $id.ToLowerInvariant(), $ver)
-            if (Test-Path $dir) {
-                Remove-Item $dir -Recurse -Force
-                Write-Log "   cache silindi (kaçak): $id/$ver"
-            }
-        }
-    }
+    # 3b) Emniyet ağı: toPack'te OLMAYAN ama feed'deki nupkg'ı cache'tekinden yeni olan
+    #     paketler (pack-on-build kaçakları) da düşürülür — bkz. Remove-StaleCachedPackages.
+    Invoke-Step 'Global cache eviction (bayat cache)' { Remove-StaleCachedPackages $gpf }
 
     Write-Ok ("Özet: {0} paket yenilendi → {1}" -f $toPack.Count, $script:PackageFolder)
 }
@@ -511,7 +534,8 @@ Kullanım: build.ps1 <action> [seçenekler]
 
   build               Incremental derleme (clean yok, pack yok — hızlı yol)
   pack                build + sadece değişen projeleri paketle + feed'e kopyala
-                      + global cache'ten sadece onları düşür
+                      + global cache'ten sadece onları düşür (ve feed'e göre
+                      bayat kalmış cache girdilerini — paketleme olmasa da)
   pack -All           Tüm projeleri paketle
   test                Ayarlardaki test projelerini çalıştır (önce testSolution derlenir — ref-flip)
                       Birim lane: build.ps1 test   (settings.testFilter = UnitTests/Importing/Security)
